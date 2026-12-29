@@ -5,7 +5,7 @@
 //! var budget: BudgetAllocator = .init(ctx.allocator, 64 * 1024);
 //! var arena: std.heap.ArenaAllocator = .init(budget.allocator());
 //! defer arena.deinit();
-//! const child = ctx.withScratch(arena.allocator());
+//! const child = ctx.withTempAllocator(arena.allocator());
 //! ```
 
 const std = @import("std");
