@@ -6,7 +6,13 @@
     // package across versions. Changing it has security and trust implications.
     .fingerprint = 0x1def8aa592e5d19d,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .zlinter = .{
+            .url = "git+https://github.com/kurtwagner/zlinter?ref=0.17.x#13c9aa94ce82d060af66f72dc9b69cc3afc0ea3d",
+            .hash = "zlinter-0.0.1-OjQ08b1sFgBvVWCbfIWjwfgKw7zQ9FjKOWOeuZIj6X0z",
+            .lazy = true,
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

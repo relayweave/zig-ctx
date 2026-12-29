@@ -32,6 +32,21 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "docs",
     });
     b.step("docs", "Generate API documentation into zig-out/docs").dependOn(&install_docs.step);
+
+    // Root-only, so packages that depend on zig_ctx never fetch the linter.
+    if (b.isRoot()) addLintStep(b);
+}
+
+fn addLintStep(b: *std.Build) void {
+    const step = b.step("lint", "Check for uses of deprecated APIs");
+    const zlinter = b.lazyImport(@This(), "zlinter") orelse return;
+    var linter = zlinter.builder(b, .{});
+    linter.addPaths(.{
+        .include_dirs = &.{ b.path("src"), b.path("examples") },
+        .include_files = &.{b.path("build.zig")},
+    });
+    linter.addRule(.{ .builtin = .no_deprecated }, .{ .severity = .@"error" });
+    step.dependOn(linter.build());
 }
 
 fn addTestRun(b: *std.Build, step: *std.Build.Step, tests: *std.Build.Step.Compile) void {
