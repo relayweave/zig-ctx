@@ -38,6 +38,10 @@ jobs:
         if: matrix.optimize == 'Debug'
         run: zig fmt --check src examples build.zig build.zig.zon
 
+      - name: Lint
+        if: matrix.optimize == 'Debug'
+        run: zig build lint
+
       - name: Test
         run: zig build test -Doptimize=${{ matrix.optimize }} --summary all
 
