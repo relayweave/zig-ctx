@@ -16,9 +16,11 @@ Requires Zig **0.17.1**.
 
 ## Install
 
+<!-- x-release-please-start-version -->
 ```sh
-zig fetch --save git+https://github.com/relayweave/zig-ctx#v0.1.0
+zig fetch --save git+https://github.com/relayweave/zig-ctx#v0.2.0
 ```
+<!-- x-release-please-end -->
 
 ```zig
 // build.zig
