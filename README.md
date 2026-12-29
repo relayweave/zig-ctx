@@ -9,6 +9,9 @@ There are no globals, no hidden allocations and no custom runtime. It builds on
 `std.mem.Allocator`, `std.Io`, native `std.Io` task cancellation and the
 monotonic clock and timeout APIs.
 
+For a guided tour of the design, read
+[Introducing zig-ctx](https://relayweavelabs.com/notes/introducing-zig-ctx).
+
 Requires Zig **0.17.1**.
 
 ## Install
