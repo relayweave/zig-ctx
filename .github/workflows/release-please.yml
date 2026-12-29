@@ -1,0 +1,41 @@
+name: release-please
+
+# Conventional commits on main (feat:, fix:, feat!:) drive the release PR.
+# Merging it tags vX.Y.Z and publishes the GitHub release. Zig consumers fetch
+# the tag directly, so there are no build artifacts to attach.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # Release PRs opened with GITHUB_TOKEN do not trigger CI. Set the
+      # RELEASE_APP_ID variable and RELEASE_APP_PRIVATE_KEY secret to open them
+      # as a GitHub App instead, so CI runs on the release PR.
+      - name: Mint GitHub App installation token
+        id: app-token
+        if: vars.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
