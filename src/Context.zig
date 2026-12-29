@@ -1,12 +1,12 @@
 //! Explicit execution context: a small, copyable, non-owning bundle of the
-//! allocators, `std.Io`, cancellation, deadline, logger, tracer and request
-//! identity that a unit of work needs.
+//! allocators, `std.Io`, cancellation, deadline, logger, tracer, request
+//! identity and propagated trace metadata that a unit of work needs.
 //!
 //! A `Context` borrows everything it refers to. Derivation (`with*`) returns a
 //! modified copy and never allocates; a derived context must not outlive the
 //! resources it borrows, and must not free memory owned by its parent's
-//! allocators. Scratch memory belongs to the scope that created the scratch
-//! allocator (typically an arena), which frees it when the scope ends.
+//! allocators. Temporary memory belongs to the scope that created the
+//! temporary allocator (typically an arena), which frees it when the scope ends.
 
 const std = @import("std");
 const Io = std.Io;
@@ -16,6 +16,7 @@ const CancellationToken = @import("CancellationToken.zig");
 const Deadline = @import("Deadline.zig");
 const Logger = @import("Logger.zig");
 const trace = @import("trace.zig");
+const Baggage = @import("Baggage.zig");
 
 const Context = @This();
 
@@ -27,14 +28,20 @@ pub const Error = Io.Cancelable || CancellationToken.Error || Deadline.Error;
 /// For allocations that outlive the current call; the caller owns the result.
 allocator: Allocator,
 /// For temporary allocations; freed in bulk by the scope that owns it.
-scratch: Allocator,
+temp_allocator: Allocator,
 io: Io,
 cancellation: ?*CancellationToken = null,
 deadline: ?Deadline = null,
 logger: Logger = .noop,
+/// Fields attached to every record logged through this context.
+log_fields: ?*const Logger.FieldList = null,
 tracer: trace.Tracer = .noop,
 request_id: ?u128 = null,
 trace_context: ?trace.TraceContext = null,
+/// W3C `tracestate`, propagated unchanged alongside `trace_context`.
+trace_state: ?trace.TraceState = null,
+/// W3C baggage, propagated unchanged.
+baggage: ?Baggage = null,
 
 /// One cooperative check of native task cancellation, the cancellation token and
 /// the deadline. Blocking operations should additionally pass `timeout()` and
@@ -52,11 +59,11 @@ pub fn withAllocator(ctx: Context, allocator: Allocator) Context {
     return c;
 }
 
-/// Replaces the scratch allocator. Its owner frees the scratch memory when
+/// Replaces the temporary allocator. Its owner frees the temporary memory when
 /// the derived context's scope ends.
-pub fn withScratch(ctx: Context, scratch: Allocator) Context {
+pub fn withTempAllocator(ctx: Context, temp_allocator: Allocator) Context {
     var c = ctx;
-    c.scratch = scratch;
+    c.temp_allocator = temp_allocator;
     return c;
 }
 
@@ -82,10 +89,36 @@ pub fn withTimeout(ctx: Context, duration: Io.Duration) Context {
     return ctx.withDeadline(.fromNow(ctx.io, duration));
 }
 
+/// For work that must still run after `ctx` is canceled or past its deadline
+/// (rollback, flushing, releasing a lease): drops the cancellation token and
+/// the deadline, keeps everything else. This is the one way to escape the
+/// parent's deadline, so bound the work again, e.g.
+/// `ctx.detached().withTimeout(cleanup_budget)`. Native task cancellation
+/// still applies; block it for the cleanup with
+/// `ctx.io.swapCancelProtection(.blocked)`.
+pub fn detached(ctx: Context) Context {
+    var c = ctx;
+    c.cancellation = null;
+    c.deadline = null;
+    return c;
+}
+
 /// Replaces the logger. Its sink must outlive every context holding it.
 pub fn withLogger(ctx: Context, logger: Logger) Context {
     var c = ctx;
     c.logger = logger;
+    return c;
+}
+
+/// Attaches `list.fields` to every record logged through the derived context,
+/// after the parent's bound fields. Links `list` to the parent's chain in
+/// place (no allocation), so `list` must outlive the derived context and be
+/// bound under one parent only.
+pub fn withLogFields(ctx: Context, list: *Logger.FieldList) Context {
+    assert(list.parent == null or list.parent == ctx.log_fields);
+    list.parent = ctx.log_fields;
+    var c = ctx;
+    c.log_fields = list;
     return c;
 }
 
@@ -109,6 +142,32 @@ pub fn withTraceContext(ctx: Context, trace_context: trace.TraceContext) Context
     var c = ctx;
     c.trace_context = trace_context;
     return c;
+}
+
+/// Sets the `tracestate` to propagate, e.g. parsed from an incoming header
+/// with `TraceState.parse`. Borrowed.
+pub fn withTraceState(ctx: Context, trace_state: trace.TraceState) Context {
+    var c = ctx;
+    c.trace_state = trace_state;
+    return c;
+}
+
+/// Sets the baggage to propagate, e.g. parsed from an incoming header with
+/// `Baggage.parse`. Borrowed.
+pub fn withBaggage(ctx: Context, baggage: Baggage) Context {
+    var c = ctx;
+    c.baggage = baggage;
+    return c;
+}
+
+/// Why `checkpoint` fails, with the detail its error cannot carry: the token's
+/// cause (`CancellationToken.cancelWithCause`), else `error.DeadlineExceeded`
+/// once the deadline has passed, else null. Native task cancellation shows up
+/// only through `checkpoint`, because querying it consumes the request.
+pub fn cause(ctx: Context) ?anyerror {
+    if (ctx.cancellation) |token| if (token.cause()) |c| return c;
+    if (ctx.deadline) |d| if (d.expired(ctx.io)) return error.DeadlineExceeded;
+    return null;
 }
 
 /// The deadline as an `Io.Timeout`, for blocking `std.Io` operations
@@ -162,6 +221,7 @@ fn writeLog(
     ctx.logger.write(&.{
         .level = level,
         .message = w.buffered(),
+        .bound_fields = ctx.log_fields,
         .fields = fields,
         .request_id = ctx.request_id,
         .trace_context = ctx.trace_context,
@@ -183,11 +243,11 @@ const testing = std.testing;
 const test_backends = @import("testing.zig");
 
 fn testContext() Context {
-    return .{ .allocator = testing.allocator, .scratch = testing.allocator, .io = testing.io };
+    return .{ .allocator = testing.allocator, .temp_allocator = testing.allocator, .io = testing.io };
 }
 
 fn virtualContext(clock: *test_backends.VirtualClock) Context {
-    return .{ .allocator = testing.allocator, .scratch = testing.allocator, .io = clock.io() };
+    return .{ .allocator = testing.allocator, .temp_allocator = testing.allocator, .io = clock.io() };
 }
 
 fn cancelToken(token: *CancellationToken, io: Io) void {
@@ -196,7 +256,7 @@ fn cancelToken(token: *CancellationToken, io: Io) void {
 
 test "derivation returns modified copies and leaves the parent untouched" {
     const parent = testContext();
-    const child = parent.withRequestId(42).withScratch(testing.failing_allocator).withTimeout(.fromSeconds(5));
+    const child = parent.withRequestId(42).withTempAllocator(testing.failing_allocator).withTimeout(.fromSeconds(5));
     try testing.expectEqual(null, parent.request_id);
     try testing.expectEqual(null, parent.deadline);
     try testing.expectEqual(@as(?u128, 42), child.request_id);
@@ -206,7 +266,7 @@ test "derivation returns modified copies and leaves the parent untouched" {
 
 test "a child cannot extend its parent's deadline" {
     var clock: test_backends.VirtualClock = undefined;
-    clock.init(testing.allocator);
+    clock.init(testing.allocator, .{});
     defer clock.deinit();
     const parent = virtualContext(&clock).withTimeout(.fromSeconds(1));
     const extended = parent.withTimeout(.fromSeconds(3600));
@@ -247,7 +307,7 @@ test "timeout exposes the deadline to blocking std.Io calls" {
 
 test "sleep stops at the deadline" {
     var clock: test_backends.VirtualClock = undefined;
-    clock.init(testing.allocator);
+    clock.init(testing.allocator, .{});
     defer clock.deinit();
     const expired = virtualContext(&clock).withTimeout(.zero);
     try testing.expectError(error.DeadlineExceeded, expired.sleep(.fromSeconds(3600)));
@@ -268,7 +328,7 @@ test "sleep stops at the deadline" {
 
 test "sleep completes when nothing interrupts it" {
     var clock: test_backends.VirtualClock = undefined;
-    clock.init(testing.allocator);
+    clock.init(testing.allocator, .{});
     defer clock.deinit();
     var root: CancellationToken = .{};
     try virtualContext(&clock).withCancellation(&root).withTimeout(.fromSeconds(3600)).sleep(.fromMilliseconds(1));
@@ -286,33 +346,71 @@ test "sleep wakes when the token is canceled by another task" {
     try testing.expectError(error.ContextCanceled, ctx.sleep(.fromSeconds(3600)));
 }
 
-/// Scratch for temporaries, `allocator` for the caller-owned result.
+const Halt = error{Shutdown};
+
+test "cause reports the token's cause, then the deadline" {
+    var clock: test_backends.VirtualClock = undefined;
+    clock.init(testing.allocator, .{});
+    defer clock.deinit();
+    const io = clock.io();
+    var root: CancellationToken = .{};
+    const ctx = virtualContext(&clock).withCancellation(&root).withTimeout(.fromSeconds(1));
+    try testing.expectEqual(null, ctx.cause());
+    clock.advance(.fromSeconds(1));
+    try testing.expectEqual(@as(?anyerror, error.DeadlineExceeded), ctx.cause());
+    root.cancelWithCause(io, Halt.Shutdown);
+    try testing.expectEqual(@as(?anyerror, Halt.Shutdown), ctx.cause());
+    try testing.expectError(error.ContextCanceled, ctx.checkpoint());
+}
+
+test "detached drops cancellation and deadline but keeps the rest" {
+    var clock: test_backends.VirtualClock = undefined;
+    clock.init(testing.allocator, .{});
+    defer clock.deinit();
+    var root: CancellationToken = .{};
+    var rec: test_backends.RecordingLogger = .{};
+    const ctx = virtualContext(&clock).withCancellation(&root).withTimeout(.fromSeconds(1)).withLogger(rec.logger()).withRequestId(9);
+    root.cancel(clock.io());
+    clock.advance(.fromSeconds(2));
+
+    const cleanup = ctx.detached().withTimeout(.fromSeconds(5));
+    try cleanup.checkpoint();
+    try testing.expectEqual(null, cleanup.cause());
+    cleanup.log(.info, "rolled back", .{}, &.{});
+    try testing.expectEqual(@as(?u128, 9), rec.request_id);
+    clock.advance(.fromSeconds(5));
+    try testing.expectError(error.DeadlineExceeded, cleanup.checkpoint());
+    // The original context is untouched.
+    try testing.expectError(error.ContextCanceled, ctx.checkpoint());
+}
+
+/// Temporary allocator for temporaries, `allocator` for the caller-owned result.
 fn shout(ctx: Context, name: []const u8) Allocator.Error![]u8 {
-    const upper = try ctx.scratch.alloc(u8, name.len);
+    const upper = try ctx.temp_allocator.alloc(u8, name.len);
     for (upper, name) |*u, c| u.* = std.ascii.toUpper(c);
     return std.fmt.allocPrint(ctx.allocator, "hello {s}", .{upper});
 }
 
-fn nestedScratchScenario(gpa: Allocator, io: Io) !void {
+fn nestedTempScenario(gpa: Allocator, io: Io) !void {
     var outer_arena: std.heap.ArenaAllocator = .init(gpa);
     defer outer_arena.deinit();
-    const root: Context = .{ .allocator = gpa, .scratch = outer_arena.allocator(), .io = io };
-    const kept = try root.scratch.dupe(u8, "outer");
+    const root: Context = .{ .allocator = gpa, .temp_allocator = outer_arena.allocator(), .io = io };
+    const kept = try root.temp_allocator.dupe(u8, "outer");
 
     const result = blk: {
-        var inner_arena: std.heap.ArenaAllocator = .init(root.scratch);
+        var inner_arena: std.heap.ArenaAllocator = .init(root.temp_allocator);
         defer inner_arena.deinit();
-        break :blk try shout(root.withScratch(inner_arena.allocator()), "ada");
+        break :blk try shout(root.withTempAllocator(inner_arena.allocator()), "ada");
     };
     defer gpa.free(result);
 
     try testing.expectEqualStrings("hello ADA", result);
-    // Ending the inner scope did not disturb the parent's scratch.
+    // Ending the inner scope did not disturb the parent's temporary memory.
     try testing.expectEqualStrings("outer", kept);
 }
 
-test "nested scratch scopes clean up at every allocation failure" {
-    try testing.checkAllAllocationFailures(testing.allocator, nestedScratchScenario, .{testing.io});
+test "nested temporary allocator scopes clean up at every allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, nestedTempScenario, .{testing.io});
 }
 
 const Tripwire = struct {
@@ -326,7 +424,7 @@ const Tripwire = struct {
 test "no-op observability skips formatting and allocates nothing" {
     const ctx: Context = .{
         .allocator = testing.failing_allocator,
-        .scratch = testing.failing_allocator,
+        .temp_allocator = testing.failing_allocator,
         .io = testing.io,
     };
     var hit = false;
@@ -359,6 +457,22 @@ test "logger receives message, fields and correlation ids; filters by level" {
     try testing.expectEqual(Logger.max_message_len, rec.message().len);
 }
 
+test "bound log fields chain outer to inner and leave the parent's intact" {
+    var rec: test_backends.RecordingLogger = .{};
+    const base = testContext().withLogger(rec.logger());
+    var request: Logger.FieldList = .{ .fields = &.{ .string("user", "ada"), .uint("tenant", 3) } };
+    const outer = base.withLogFields(&request);
+    var job: Logger.FieldList = .{ .fields = &.{.string("job", "sync")} };
+    const inner = outer.withLogFields(&job);
+
+    inner.log(.info, "step", .{}, &.{.int("n", 1)});
+    try testing.expectEqualStrings("step user=\"ada\" tenant=3 job=\"sync\" n=1", rec.formatted());
+    outer.log(.info, "done", .{}, &.{});
+    try testing.expectEqualStrings("done user=\"ada\" tenant=3", rec.formatted());
+    base.log(.info, "plain", .{}, &.{});
+    try testing.expectEqualStrings("plain", rec.formatted());
+}
+
 test "startSpan derives a child trace context and leaves the parent's intact" {
     var rec: test_backends.RecordingTracer = .{};
     const incoming = try trace.TraceContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
@@ -379,4 +493,15 @@ test "no-op tracer still propagates the incoming trace context" {
     const child, const span = testContext().withTraceContext(incoming).startSpan("op");
     defer span.end(.ok);
     try testing.expectEqual(@as(?trace.TraceContext, incoming), child.trace_context);
+}
+
+test "tracestate and baggage propagate through derived contexts and spans" {
+    var rec: test_backends.RecordingTracer = .{};
+    const state = try trace.TraceState.parse("congo=t61rcWkgMzE,rojo=00f067aa0ba902b7");
+    const baggage = try Baggage.parse("userId=alice,isProduction=false");
+    const ctx = testContext().withTracer(rec.tracer()).withTraceState(state).withBaggage(baggage);
+    const child, const span = ctx.withTimeout(.fromSeconds(1)).startSpan("op");
+    defer span.end(.ok);
+    try testing.expectEqualStrings("00f067aa0ba902b7", child.trace_state.?.get("rojo").?);
+    try testing.expectEqualStrings("alice", child.baggage.?.get("userId").?);
 }

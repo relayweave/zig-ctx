@@ -1,7 +1,7 @@
 # zig-ctx
 
 An explicit execution context for Zig: Go-style cancellation, deadlines and
-request metadata, combined with Jai/Odin-style allocators, scratch memory and
+request metadata, combined with Jai/Odin-style allocators, temporary memory and
 injectable logging and tracing.
 
 `Context` is a small, copyable, non-owning value that you pass as a parameter.
@@ -35,15 +35,15 @@ with the library:
 const Scope = zig_ctx.Scope(Context.Error);
 
 pub fn handleRequest(parent: Context, request_id: u128) Error!u64 {
-    // Request-scoped scratch memory, released in one go when the request ends.
+    // Request-scoped temporary memory, released in one go when the request ends.
     var arena: std.heap.ArenaAllocator = .init(parent.allocator);
     defer arena.deinit();
     const ctx = parent
         .withRequestId(request_id)
-        .withScratch(arena.allocator())
+        .withTempAllocator(arena.allocator())
         .withTimeout(.fromSeconds(2));
 
-    const ids = try ctx.scratch.alloc(u32, 4);
+    const ids = try ctx.temp_allocator.alloc(u32, 4);
     for (ids, 0..) |*id, i| id.* = @intCast(i * 10);
 
     var total: std.atomic.Value(u64) = .init(0);
@@ -65,12 +65,13 @@ pub fn handleRequest(parent: Context, request_id: u128) Error!u64 {
 
 | Type | Purpose |
 |---|---|
-| `Context` | Allocator, scratch allocator, `std.Io`, cancellation token, deadline, logger, tracer, request id, trace context. Every `with*` derivation returns a copy and never allocates. |
-| `CancellationToken` | Cooperative parent/child cancellation. Cancelling a token cancels its descendants, never its ancestors. |
+| `Context` | Allocator, temporary allocator, `std.Io`, cancellation token, deadline, logger, bound log fields, tracer, request id, trace context, `tracestate`, baggage. Every `with*` derivation returns a copy and never allocates. |
+| `CancellationToken` | Cooperative parent/child cancellation with a recorded cause and on-cancel hooks. Cancelling a token cancels its descendants, never its ancestors. |
 | `Deadline` | Absolute instant on the monotonic `awake` clock. A child context can shorten its parent's deadline but never extend it. |
 | `Scope(TaskError)` | Structured concurrency on `std.Io.Group`. Tasks are always joined before `wait` or `deinit` returns. |
 | `Logger`, `Tracer` | Injectable interfaces with no-op defaults. Sinks and exporters live outside this package. |
-| `TraceContext` | W3C Trace Context identity, with `traceparent` parsing and formatting. |
+| `TraceContext`, `TraceState` | W3C Trace Context identity (`traceparent`) and vendor state (`tracestate`), with parsing and formatting. |
+| `Baggage` | W3C baggage, validated and propagated unchanged. |
 | `BudgetAllocator` | Caps the live bytes taken through any allocator. |
 
 ### Cancellation and deadlines
@@ -94,12 +95,29 @@ There are three layers, from cheapest to strongest:
 - `error.ContextCanceled`: the context's token was canceled.
 - `error.DeadlineExceeded`: the deadline passed.
 
+`token.cancelWithCause(io, err)` records why a token was canceled, like Go's
+`WithCancelCause`. `ctx.cause()` returns that error, or
+`error.DeadlineExceeded`, without widening `Context.Error`. A `Scope` records
+its first task failure as the cause, so sibling tasks can see why they were
+interrupted.
+
+Cleanup that must still run after cancellation (a rollback, a flush, releasing
+a lease) uses `ctx.detached().withTimeout(budget)`. That keeps the allocators,
+logger and ids, and drops the token and deadline. To also block native task
+cancellation, wrap the cleanup in `ctx.io.swapCancelProtection(.blocked)`.
+
+To interrupt blocking work that does not go through `std.Io`, such as a C
+library or a foreign file descriptor, register a `CancellationToken.Hook` with
+`addHook`. It runs once when the token or an ancestor is canceled. Once
+`removeHook` returns, the callback is no longer running.
+
 ### Memory
 
 - `ctx.allocator` is for results that outlive the call. The caller owns them.
-- `ctx.scratch` is for temporaries. The scope that created the scratch allocator,
-  usually an `std.heap.ArenaAllocator`, frees everything when it ends. Give a
-  nested scope its own arena; never reset a parent's arena from a child.
+- `ctx.temp_allocator` is for temporaries. The scope that created the
+  temporary allocator, usually an `std.heap.ArenaAllocator`, frees everything
+  when it ends. Give a nested scope its own arena; never reset a parent's arena
+  from a child.
 - Wrap any allocator in a `BudgetAllocator` to cap a scope's live memory.
 
 ### Logging and tracing
@@ -122,6 +140,11 @@ pub fn logger(self: *MySink) zig_ctx.Logger {
 - Messages are formatted into a bounded stack buffer, so logging never
   allocates.
 - `Logger.std_log` forwards records to `std.log` under the `.context` scope.
+- `ctx.withLogFields(&list)` binds fields to every record logged through the
+  derived context, like slog's `With`. The `Logger.FieldList` lives in the
+  caller's frame and is chained to the parent's, so nothing is allocated.
+- `TraceState.parse` and `Baggage.parse` validate incoming headers. The
+  context carries them unchanged through derivations and spans.
 - Logging and tracing cannot fail from the caller's point of view. Backends
   handle their own errors and must be thread-safe if the context is shared
   across tasks.
@@ -131,7 +154,8 @@ pub fn logger(self: *MySink) zig_ctx.Logger {
 `zig_ctx.testing` provides deterministic backends:
 
 - `VirtualClock`: a real `std.Io.Threaded` runtime whose clocks read virtual
-  time. Deadlines and timeouts are tested by advancing time, not by waiting.
+  time and whose `random`/`randomSecure` are seeded (`.{ .seed = n }`).
+  Deadlines, timeouts and jitter are tested by advancing time, not by waiting.
 - `RecordingLogger` and `RecordingTracer`: allocation-free recorders you can
   inject in place of real sinks.
 
