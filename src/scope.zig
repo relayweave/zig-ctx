@@ -16,7 +16,8 @@ const Context = @import("Context.zig");
 const CancellationToken = @import("CancellationToken.zig");
 
 /// Tasks return `TaskError!void` (error.Canceled is always allowed). The first
-/// task error cancels the scope and is what `wait` returns.
+/// task error cancels the scope, becomes its token's cause (visible to the
+/// other tasks through `Context.cause`) and is what `wait` returns.
 pub fn Scope(comptime TaskError: type) type {
     return struct {
         const Self = @This();
@@ -122,7 +123,7 @@ pub fn Scope(comptime TaskError: type) type {
         fn fail(self: *Self, err: TaskError) void {
             if (self.outcome.cmpxchgStrong(.running, .failed, .acq_rel, .monotonic) != null) return;
             self.failure = err;
-            self.token.cancel(self.ctx.io);
+            self.token.cancelWithCause(self.ctx.io, err);
         }
 
         fn finishTask(self: *Self) void {
@@ -137,7 +138,7 @@ const test_backends = @import("testing.zig");
 const TestError = Context.Error || Io.ConcurrentError || error{Boom};
 
 fn testContext() Context {
-    return .{ .allocator = testing.allocator, .scratch = testing.allocator, .io = testing.io };
+    return .{ .allocator = testing.allocator, .temp_allocator = testing.allocator, .io = testing.io };
 }
 
 fn increment(counter: *std.atomic.Value(u32)) void {
@@ -153,6 +154,16 @@ fn blockUntilInterrupted(ctx: Context, exited: *std.atomic.Value(u32)) Io.Cancel
     defer _ = exited.fetchAdd(1, .release);
     var never: Io.Event = .unset;
     try never.wait(ctx.io);
+    unreachable;
+}
+
+/// Like `blockUntilInterrupted`, recording the context's cause on interruption.
+fn recordCauseOnInterrupt(ctx: Context, cause: *?anyerror) Io.Cancelable!void {
+    var never: Io.Event = .unset;
+    never.wait(ctx.io) catch |err| {
+        cause.* = ctx.cause();
+        return err;
+    };
     unreachable;
 }
 
@@ -204,11 +215,22 @@ test "first task failure is returned and interrupts siblings blocked in I/O" {
     try testing.expectEqual(@as(u32, 2), exited.load(.acquire));
 }
 
+test "siblings see the first task failure as the cancellation cause" {
+    var scope: Scope(TestError) = undefined;
+    scope.init(testContext());
+    defer scope.deinit();
+    var cause: ?anyerror = null;
+    try scope.spawn(recordCauseOnInterrupt, .{ scope.context(), &cause });
+    try scope.spawn(failWith, .{error.Boom});
+    try testing.expectError(error.Boom, scope.wait());
+    try testing.expectEqual(@as(?anyerror, error.Boom), cause);
+}
+
 test "deadline interrupts tasks blocked in I/O" {
     var clock: test_backends.VirtualClock = undefined;
-    clock.init(testing.allocator);
+    clock.init(testing.allocator, .{});
     defer clock.deinit();
-    const base: Context = .{ .allocator = testing.allocator, .scratch = testing.allocator, .io = clock.io() };
+    const base: Context = .{ .allocator = testing.allocator, .temp_allocator = testing.allocator, .io = clock.io() };
     for ([_]Io.Duration{ .zero, .fromMilliseconds(5) }) |budget| {
         const start = clock.instant();
         var scope: Scope(TestError) = undefined;

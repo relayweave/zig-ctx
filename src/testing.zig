@@ -1,5 +1,5 @@
 //! Deterministic test support: recording `Logger`/`Tracer` backends and a
-//! virtual-time `std.Io`.
+//! virtual-time, seeded-random `std.Io`.
 //!
 //! The recorders keep their observations in fixed-size fields (no allocation)
 //! and are not thread-safe: inject each instance into one task at a time.
@@ -9,8 +9,9 @@ const Io = std.Io;
 const Logger = @import("Logger.zig");
 const trace = @import("trace.zig");
 
-/// A real `Io.Threaded` runtime whose clocks read virtual time, so deadline
-/// and timeout behaviour can be tested without waiting on wall-clock time.
+/// A real `Io.Threaded` runtime whose clocks read virtual time and whose
+/// randomness is seeded, so deadline, timeout and jitter behaviour can be
+/// tested without waiting on wall-clock time.
 ///
 /// Virtual time only moves forward, through `advance` or a timed wait:
 /// - Every `Io.Clock` reads the same virtual instant, starting at zero.
@@ -21,11 +22,20 @@ const trace = @import("trace.zig");
 ///   models an otherwise idle system, so a test must not depend on another task
 ///   waking a timed wait before its deadline.
 /// - Untimed waits, wakes, tasks, groups and cancellation use the real runtime.
+/// - `Io.random` and `Io.randomSecure` return a SplitMix64 stream from
+///   `Options.seed`: the same calls in the same order yield the same bytes.
+///   Never use this `Io` where real secrets are generated.
 ///
 /// Must not move after `init`, because `io()` points into it.
 pub const VirtualClock = struct {
     threaded: Io.Threaded,
     now_ns: std.atomic.Value(i64),
+    rng_state: std.atomic.Value(u64),
+
+    pub const Options = struct {
+        /// Seeds `Io.random` and `Io.randomSecure`.
+        seed: u64 = 0,
+    };
 
     /// `Threaded`'s vtable never depends on the instance, so it is computed once
     /// at compile time; only the time hooks are replaced.
@@ -36,12 +46,14 @@ pub const VirtualClock = struct {
         v.sleep = sleep;
         v.futexWait = futexWait;
         v.batchAwaitConcurrent = batchAwaitConcurrent;
+        v.random = random;
+        v.randomSecure = randomSecure;
         break :blk v;
     };
 
     /// `gpa` backs the thread pool, as in `Io.Threaded.init`.
-    pub fn init(self: *VirtualClock, gpa: std.mem.Allocator) void {
-        self.* = .{ .threaded = .init(gpa, .{}), .now_ns = .init(0) };
+    pub fn init(self: *VirtualClock, gpa: std.mem.Allocator, options: Options) void {
+        self.* = .{ .threaded = .init(gpa, .{}), .now_ns = .init(0), .rng_state = .init(options.seed) };
     }
 
     /// All tasks started through `io()` must have finished.
@@ -112,6 +124,33 @@ pub const VirtualClock = struct {
             else => |e| return e,
         };
     }
+
+    const golden_gamma: u64 = 0x9e3779b97f4a7c15;
+
+    /// SplitMix64 over an atomic counter, so concurrent callers never share
+    /// an output word.
+    fn fill(self: *VirtualClock, buffer: []u8) void {
+        var rest = buffer;
+        while (rest.len > 0) {
+            var z = self.rng_state.fetchAdd(golden_gamma, .monotonic) +% golden_gamma;
+            z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+            z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+            z ^= z >> 31;
+            const bytes = std.mem.toBytes(std.mem.nativeToLittle(u64, z));
+            const n = @min(bytes.len, rest.len);
+            @memcpy(rest[0..n], bytes[0..n]);
+            rest = rest[n..];
+        }
+    }
+
+    fn random(userdata: ?*anyopaque, buffer: []u8) void {
+        fromUserdata(userdata).fill(buffer);
+    }
+
+    fn randomSecure(userdata: ?*anyopaque, buffer: []u8) Io.RandomSecureError!void {
+        try base_vtable.checkCancel(userdata);
+        fromUserdata(userdata).fill(buffer);
+    }
 };
 
 /// Records the number of accepted records and a copy of the last one.
@@ -125,6 +164,8 @@ pub const RecordingLogger = struct {
     truncated: bool = false,
     request_id: ?u128 = null,
     trace_context: ?trace.TraceContext = null,
+    formatted_buf: [2 * Logger.max_message_len]u8 = undefined,
+    formatted_len: usize = 0,
 
     const vtable: Logger.VTable = .{ .enabled = enabled, .write = write };
 
@@ -136,6 +177,12 @@ pub const RecordingLogger = struct {
     /// The last accepted message.
     pub fn message(self: *const RecordingLogger) []const u8 {
         return self.message_buf[0..self.message_len];
+    }
+
+    /// The last accepted record as formatted by `Logger.Record.format`,
+    /// truncated to the buffer.
+    pub fn formatted(self: *const RecordingLogger) []const u8 {
+        return self.formatted_buf[0..self.formatted_len];
     }
 
     fn enabled(ptr: ?*anyopaque, level: Logger.Level) bool {
@@ -154,6 +201,9 @@ pub const RecordingLogger = struct {
         self.truncated = record.truncated;
         self.request_id = record.request_id;
         self.trace_context = record.trace_context;
+        var w: Io.Writer = .fixed(&self.formatted_buf);
+        w.print("{f}", .{record.*}) catch {};
+        self.formatted_len = w.buffered().len;
     }
 };
 
@@ -195,7 +245,7 @@ pub const RecordingTracer = struct {
 
 test "virtual clock moves only through advance and timed waits" {
     var clock: VirtualClock = undefined;
-    clock.init(std.testing.allocator);
+    clock.init(std.testing.allocator, .{});
     defer clock.deinit();
     const io = clock.io();
 
@@ -217,7 +267,7 @@ test "virtual clock moves only through advance and timed waits" {
 
 test "virtual clock does not advance when the futex word already changed" {
     var clock: VirtualClock = undefined;
-    clock.init(std.testing.allocator);
+    clock.init(std.testing.allocator, .{});
     defer clock.deinit();
     const io = clock.io();
     const word: u32 = 1;
@@ -228,7 +278,7 @@ test "virtual clock does not advance when the futex word already changed" {
 test "virtual clock covers timed I/O operations" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var clock: VirtualClock = undefined;
-    clock.init(std.testing.allocator);
+    clock.init(std.testing.allocator, .{});
     defer clock.deinit();
     const io = clock.io();
 
@@ -253,4 +303,18 @@ test "virtual clock covers timed I/O operations" {
     const n = try (try io.operateTimeout(read, timeout)).file_read_streaming;
     try std.testing.expectEqualStrings("x", buf[0..n]);
     try std.testing.expectEqual(Io.Timestamp.fromNanoseconds(std.time.ns_per_s), clock.instant());
+}
+
+test "virtual clock randomness is reproducible from the seed" {
+    var draws: [3][13]u8 = undefined;
+    for (&draws, [_]u64{ 7, 7, 8 }) |*out, seed| {
+        var clock: VirtualClock = undefined;
+        clock.init(std.testing.allocator, .{ .seed = seed });
+        defer clock.deinit();
+        const io = clock.io();
+        io.random(out[0..5]);
+        try io.randomSecure(out[5..]);
+    }
+    try std.testing.expectEqualSlices(u8, &draws[0], &draws[1]);
+    try std.testing.expect(!std.mem.eql(u8, &draws[0], &draws[2]));
 }

@@ -71,7 +71,7 @@ test "non-positive timeouts are already expired" {
 
 test "future deadline is pending until its instant" {
     var virtual: @import("testing.zig").VirtualClock = undefined;
-    virtual.init(testing.allocator);
+    virtual.init(testing.allocator, .{});
     defer virtual.deinit();
     const io = virtual.io();
     const d = Deadline.fromNow(io, .fromSeconds(10));
@@ -108,7 +108,7 @@ test "maximum duration saturates" {
 
 test "remaining saturates for deadlines from extreme negative durations" {
     var virtual: @import("testing.zig").VirtualClock = undefined;
-    virtual.init(testing.allocator);
+    virtual.init(testing.allocator, .{});
     defer virtual.deinit();
     const io = virtual.io();
     virtual.advance(.fromNanoseconds(1));

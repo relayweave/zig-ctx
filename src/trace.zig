@@ -1,6 +1,7 @@
 //! Trace identity, an injectable tracer interface and W3C Trace Context
-//! (`traceparent`) propagation. Exporters live outside this package: implement
-//! `Tracer.VTable` to bridge into OpenTelemetry or any other backend.
+//! (`traceparent`, `tracestate`) propagation. Exporters live outside this
+//! package: implement `Tracer.VTable` to bridge into OpenTelemetry or any
+//! other backend.
 
 const std = @import("std");
 const Io = std.Io;
@@ -75,6 +76,102 @@ pub const TraceContext = struct {
             'a'...'f' => c - 'a' + 10,
             else => error.InvalidTraceparent,
         };
+    }
+};
+
+/// W3C `tracestate` header value: vendor-specific entries propagated
+/// alongside `traceparent`. Validated by `parse`, then borrowed unchanged.
+pub const TraceState = struct {
+    /// The validated header value, borrowed from the caller.
+    value: []const u8,
+
+    /// W3C limit on non-empty list members.
+    pub const max_members = 32;
+
+    /// Any malformed `tracestate` value.
+    pub const ParseError = error{InvalidTracestate};
+
+    /// Validates a `tracestate` header value: at most `max_members` unique
+    /// `key=value` members separated by commas, with optional whitespace and
+    /// empty members. W3C lets a receiver discard an invalid `tracestate`
+    /// while keeping `traceparent`.
+    pub fn parse(text: []const u8) ParseError!TraceState {
+        var keys: [max_members][]const u8 = undefined;
+        var count: usize = 0;
+        var it = members(text);
+        while (it.next()) |member| {
+            const eq = std.mem.indexOfScalar(u8, member, '=') orelse return error.InvalidTracestate;
+            const key = member[0..eq];
+            if (!validKey(key) or !validValue(member[eq + 1 ..])) return error.InvalidTracestate;
+            if (count == max_members) return error.InvalidTracestate;
+            for (keys[0..count]) |k| if (std.mem.eql(u8, k, key)) return error.InvalidTracestate;
+            keys[count] = key;
+            count += 1;
+        }
+        return .{ .value = text };
+    }
+
+    /// The value of `key`'s entry, if present.
+    pub fn get(ts: TraceState, key: []const u8) ?[]const u8 {
+        var it = members(ts.value);
+        while (it.next()) |member| {
+            const eq = std.mem.indexOfScalar(u8, member, '=').?;
+            if (std.mem.eql(u8, member[0..eq], key)) return member[eq + 1 ..];
+        }
+        return null;
+    }
+
+    /// Writes the header value unchanged.
+    pub fn format(ts: TraceState, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeAll(ts.value);
+    }
+
+    /// Non-empty members with surrounding whitespace removed.
+    const MemberIterator = struct {
+        inner: std.mem.SplitIterator(u8, .scalar),
+
+        fn next(it: *MemberIterator) ?[]const u8 {
+            while (it.inner.next()) |raw| {
+                const member = std.mem.trim(u8, raw, " \t");
+                if (member.len != 0) return member;
+            }
+            return null;
+        }
+    };
+
+    fn members(text: []const u8) MemberIterator {
+        return .{ .inner = std.mem.splitScalar(u8, text, ',') };
+    }
+
+    /// `simple-key` or `tenant-id@system-id`.
+    fn validKey(key: []const u8) bool {
+        if (std.mem.indexOfScalar(u8, key, '@')) |at| {
+            const tenant = key[0..at];
+            const system = key[at + 1 ..];
+            return tenant.len >= 1 and tenant.len <= 241 and
+                (std.ascii.isLower(tenant[0]) or std.ascii.isDigit(tenant[0])) and allKeyChars(tenant[1..]) and
+                system.len >= 1 and system.len <= 14 and std.ascii.isLower(system[0]) and allKeyChars(system[1..]);
+        }
+        return key.len >= 1 and key.len <= 256 and std.ascii.isLower(key[0]) and allKeyChars(key[1..]);
+    }
+
+    fn allKeyChars(text: []const u8) bool {
+        for (text) |c| switch (c) {
+            'a'...'z', '0'...'9', '_', '-', '*', '/' => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    /// 1 to 256 printable ASCII characters other than `,` and `=`, not ending
+    /// in a space.
+    fn validValue(value: []const u8) bool {
+        if (value.len == 0 or value.len > 256 or value[value.len - 1] == ' ') return false;
+        for (value) |c| switch (c) {
+            ' '...'+', '-'...'<', '>'...'~' => {},
+            else => return false,
+        };
+        return true;
     }
 };
 
@@ -175,4 +272,34 @@ test "no-op tracer records nothing" {
     const span = Tracer.noop.start(null, "op");
     try testing.expectEqual(null, span.context);
     span.end(.ok);
+}
+
+test "tracestate validates members and looks up entries" {
+    const ts = try TraceState.parse("rojo=00f067aa0ba902b7 , ,congo=t61rcWkgMzE,acme@sys=a b");
+    try testing.expectEqualStrings("00f067aa0ba902b7", ts.get("rojo").?);
+    try testing.expectEqualStrings("t61rcWkgMzE", ts.get("congo").?);
+    try testing.expectEqualStrings("a b", ts.get("acme@sys").?);
+    try testing.expectEqual(null, ts.get("missing"));
+    _ = try TraceState.parse("");
+
+    // `max_members` distinct members parse; one more is rejected.
+    var buf: [(TraceState.max_members + 1) * 6]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    for (0..TraceState.max_members + 1) |i| try w.print("k{d}=1,", .{i});
+    const list = w.buffered();
+    const at_limit = std.mem.lastIndexOfScalar(u8, list[0 .. list.len - 1], ',').?;
+    _ = try TraceState.parse(list[0..at_limit]);
+    try testing.expectError(error.InvalidTracestate, TraceState.parse(list));
+
+    const bad = [_][]const u8{
+        "Rojo=1", // uppercase key
+        "rojo", // no value
+        "rojo=", // empty value
+        "rojo=a=b", // '=' in value
+        "rojo=1,rojo=2", // duplicate key
+        "1abc=x", // simple key must start with a letter
+        "t@1sys=x", // system id must start with a letter
+        "t@sys@x=y", // second '@'
+    };
+    for (bad) |text| try testing.expectError(error.InvalidTracestate, TraceState.parse(text));
 }

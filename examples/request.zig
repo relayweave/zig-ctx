@@ -1,5 +1,5 @@
 //! Handling one request: a deadline, concurrent subtasks joined before
-//! returning, request-scoped scratch memory and structured logging.
+//! returning, request-scoped temporary memory and structured logging.
 
 const std = @import("std");
 const zig_ctx = @import("zig_ctx");
@@ -15,15 +15,15 @@ fn fetch(ctx: Context, id: u32, total: *std.atomic.Value(u64)) Context.Error!voi
 }
 
 pub fn handleRequest(parent: Context, request_id: u128) Error!u64 {
-    // Request-scoped scratch memory, released in one go when the request ends.
+    // Request-scoped temporary memory, released in one go when the request ends.
     var arena: std.heap.ArenaAllocator = .init(parent.allocator);
     defer arena.deinit();
     const ctx = parent
         .withRequestId(request_id)
-        .withScratch(arena.allocator())
+        .withTempAllocator(arena.allocator())
         .withTimeout(.fromSeconds(2));
 
-    const ids = try ctx.scratch.alloc(u32, 4);
+    const ids = try ctx.temp_allocator.alloc(u32, 4);
     for (ids, 0..) |*id, i| id.* = @intCast(i * 10);
 
     var total: std.atomic.Value(u64) = .init(0);
@@ -44,7 +44,7 @@ test handleRequest {
     var logger: zig_ctx.testing.RecordingLogger = .{};
     const ctx: Context = .{
         .allocator = std.testing.allocator,
-        .scratch = std.testing.allocator,
+        .temp_allocator = std.testing.allocator,
         .io = std.testing.io,
         .logger = logger.logger(),
     };

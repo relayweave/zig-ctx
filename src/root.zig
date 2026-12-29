@@ -1,7 +1,7 @@
 //! zig-ctx: explicit execution context for Zig.
 //!
 //! Go-style cancellation, deadlines and request metadata combined with
-//! caller-chosen allocators, scratch memory and injectable logging/tracing.
+//! caller-chosen allocators, temporary memory and injectable logging/tracing.
 //! No globals and no hidden allocations: everything is passed in `Context`.
 
 const std = @import("std");
@@ -24,10 +24,14 @@ pub const Tracer = trace.Tracer;
 pub const Span = trace.Span;
 /// W3C Trace Context identity with `traceparent` parsing and formatting.
 pub const TraceContext = trace.TraceContext;
+/// W3C `tracestate`, validated and propagated unchanged.
+pub const TraceState = trace.TraceState;
+/// W3C baggage, validated and propagated unchanged.
+pub const Baggage = @import("Baggage.zig");
 /// Allocator wrapper enforcing a cap on live bytes.
 pub const BudgetAllocator = @import("BudgetAllocator.zig");
 /// Deterministic test support: recording `Logger`/`Tracer` backends and a
-/// virtual-time `std.Io`.
+/// virtual-time, seeded-random `std.Io`.
 pub const testing = @import("testing.zig");
 
 test {
