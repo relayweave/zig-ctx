@@ -13,15 +13,16 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+# Zig cross-compiles from one host, so everything runs on Linux: tests execute
+# natively, and every other target is compiled (and run where an emulator can).
 jobs:
   test:
-    name: Test (${{ matrix.os }}, ${{ matrix.optimize }})
-    runs-on: ${{ matrix.os }}
+    name: Test (${{ matrix.optimize }})
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         optimize: [Debug, ReleaseSafe, ReleaseFast]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,3 +44,55 @@ jobs:
       - name: Build docs
         if: matrix.optimize == 'Debug'
         run: zig build docs
+
+  cross:
+    name: Cross (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-linux
+          - x86_64-linux-musl
+          - x86_64-macos
+          - aarch64-macos
+          - x86_64-windows
+          - aarch64-windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          install_args: zig
+
+      - name: Install QEMU
+        if: matrix.target == 'aarch64-linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
+
+      # Tests are compiled for every target and run when the host can execute
+      # them (natively, or under QEMU); see `skip_foreign_checks` in build.zig.
+      - name: Build tests
+        run: zig build test -Dtarget=${{ matrix.target }} ${{ matrix.target == 'aarch64-linux' && '-fqemu' || '' }} --summary all
+
+  # The single required status check, so the matrices can change without
+  # editing branch protection.
+  result:
+    name: CI result
+    if: always()
+    needs: [test, cross]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "A required job finished with: $result" >&2
+              exit 1
+            fi
+          done
