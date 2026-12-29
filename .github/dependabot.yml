@@ -1,0 +1,17 @@
+version: 2
+updates:
+  # The package has no Zig dependencies; keep the SHA-pinned actions current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Delay updates to avoid newly compromised releases.
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: chore
+      include: scope
