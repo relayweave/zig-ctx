@@ -100,7 +100,7 @@ pub const TraceState = struct {
         var count: usize = 0;
         var it = members(text);
         while (it.next()) |member| {
-            const eq = std.mem.indexOfScalar(u8, member, '=') orelse return error.InvalidTracestate;
+            const eq = std.mem.findScalar(u8, member, '=') orelse return error.InvalidTracestate;
             const key = member[0..eq];
             if (!validKey(key) or !validValue(member[eq + 1 ..])) return error.InvalidTracestate;
             if (count == max_members) return error.InvalidTracestate;
@@ -115,7 +115,7 @@ pub const TraceState = struct {
     pub fn get(ts: TraceState, key: []const u8) ?[]const u8 {
         var it = members(ts.value);
         while (it.next()) |member| {
-            const eq = std.mem.indexOfScalar(u8, member, '=').?;
+            const eq = std.mem.findScalar(u8, member, '=').?;
             if (std.mem.eql(u8, member[0..eq], key)) return member[eq + 1 ..];
         }
         return null;
@@ -145,7 +145,7 @@ pub const TraceState = struct {
 
     /// `simple-key` or `tenant-id@system-id`.
     fn validKey(key: []const u8) bool {
-        if (std.mem.indexOfScalar(u8, key, '@')) |at| {
+        if (std.mem.findScalar(u8, key, '@')) |at| {
             const tenant = key[0..at];
             const system = key[at + 1 ..];
             return tenant.len >= 1 and tenant.len <= 241 and
@@ -287,7 +287,7 @@ test "tracestate validates members and looks up entries" {
     var w: Io.Writer = .fixed(&buf);
     for (0..TraceState.max_members + 1) |i| try w.print("k{d}=1,", .{i});
     const list = w.buffered();
-    const at_limit = std.mem.lastIndexOfScalar(u8, list[0 .. list.len - 1], ',').?;
+    const at_limit = std.mem.findScalarLast(u8, list[0 .. list.len - 1], ',').?;
     _ = try TraceState.parse(list[0..at_limit]);
     try testing.expectError(error.InvalidTracestate, TraceState.parse(list));
 

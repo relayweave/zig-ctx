@@ -166,6 +166,7 @@ zig build test                        # library and example tests
 zig build test -Doptimize=ReleaseSafe
 zig build test -Dtarget=x86_64-windows  # compile for another target; runs only if the host can (-fqemu, -fwine)
 zig build docs                        # API docs in zig-out/docs
+zig build lint                        # fail on uses of deprecated APIs
 zig fmt --check src examples build.zig build.zig.zon
 ```
 

@@ -66,9 +66,9 @@ pub const Iterator = struct {
 const ows = " \t";
 
 fn parseMember(raw: []const u8) ParseError!Member {
-    const semi = std.mem.indexOfScalar(u8, raw, ';');
+    const semi = std.mem.findScalar(u8, raw, ';');
     const pair = raw[0 .. semi orelse raw.len];
-    const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return error.InvalidBaggage;
+    const eq = std.mem.findScalar(u8, pair, '=') orelse return error.InvalidBaggage;
     const key = std.mem.trim(u8, pair[0..eq], ows);
     const value = std.mem.trim(u8, pair[eq + 1 ..], ows);
     if (!validKey(key) or !validValue(value)) return error.InvalidBaggage;
@@ -83,7 +83,7 @@ fn parseMember(raw: []const u8) ParseError!Member {
 /// `key` or `key=value`, with optional whitespace.
 fn validProperty(raw: []const u8) bool {
     const property = std.mem.trim(u8, raw, ows);
-    const eq = std.mem.indexOfScalar(u8, property, '=') orelse return validKey(property);
+    const eq = std.mem.findScalar(u8, property, '=') orelse return validKey(property);
     return validKey(std.mem.trim(u8, property[0..eq], ows)) and validValue(std.mem.trim(u8, property[eq + 1 ..], ows));
 }
 

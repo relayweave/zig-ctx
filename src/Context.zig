@@ -9,6 +9,7 @@
 //! temporary allocator (typically an arena), which frees it when the scope ends.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -70,7 +71,7 @@ pub fn withTempAllocator(ctx: Context, temp_allocator: Allocator) Context {
 /// `token` must be the current token or one of its descendants, so cancelling
 /// the parent still reaches the derived context.
 pub fn withCancellation(ctx: Context, token: *CancellationToken) Context {
-    if (std.debug.runtime_safety) assert(token.isDescendantOf(ctx.cancellation));
+    if (builtin.optimize.runtimeSafety()) assert(token.isDescendantOf(ctx.cancellation));
     var c = ctx;
     c.cancellation = token;
     return c;
@@ -388,7 +389,7 @@ test "detached drops cancellation and deadline but keeps the rest" {
 fn shout(ctx: Context, name: []const u8) Allocator.Error![]u8 {
     const upper = try ctx.temp_allocator.alloc(u8, name.len);
     for (upper, name) |*u, c| u.* = std.ascii.toUpper(c);
-    return std.fmt.allocPrint(ctx.allocator, "hello {s}", .{upper});
+    return ctx.allocator.print("hello {s}", .{upper});
 }
 
 fn nestedTempScenario(gpa: Allocator, io: Io) !void {
