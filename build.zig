@@ -10,9 +10,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // `-Dtarget=<foreign>` compiles the tests and runs them only when the host
+    // can execute them (natively, or with -fqemu / -fwine / -fdarling).
     const test_step = b.step("test", "Run library and example tests");
     const mod_tests = b.addTest(.{ .root_module = mod });
-    test_step.dependOn(&b.addRunArtifact(mod_tests).step);
+    addTestRun(b, test_step, mod_tests);
 
     // The README example is compiled and tested so it cannot drift from the API.
     const example_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -21,7 +23,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "zig_ctx", .module = mod }},
     }) });
-    test_step.dependOn(&b.addRunArtifact(example_tests).step);
+    addTestRun(b, test_step, example_tests);
 
     const docs_obj = b.addObject(.{ .name = "zig_ctx", .root_module = mod });
     const install_docs = b.addInstallDirectory(.{
@@ -30,4 +32,10 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "docs",
     });
     b.step("docs", "Generate API documentation into zig-out/docs").dependOn(&install_docs.step);
+}
+
+fn addTestRun(b: *std.Build, step: *std.Build.Step, tests: *std.Build.Step.Compile) void {
+    const run = b.addRunArtifact(tests);
+    run.skip_foreign_checks = true;
+    step.dependOn(&run.step);
 }
